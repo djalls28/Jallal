@@ -8178,7 +8178,7 @@ struct EPGGuideView: View {
                 let offset = xOffset(for: date)
                 VStack(spacing: 0) {
                     #if os(tvOS)
-                    Text(timeFormatter.string(from: date).lowercased())
+                    Text(timeFormatter.string(from: date))
                         .scaledFont(.system(size: 20, weight: .medium).subtext())
                         .foregroundColor(Color.contrastText(.textSecondary))
                     #else
@@ -8188,7 +8188,7 @@ struct EPGGuideView: View {
                     // font while the row / column dimensions stretch,
                     // producing oversized headers at 0.75x and
                     // undersized ones at 1.5x (R3 review finding).
-                    Text(timeFormatter.string(from: date).lowercased())
+                    Text(timeFormatter.string(from: date))
                         .scaledFont(.system(size: 10 * guideScale, weight: .medium).subtext())
                         .foregroundColor(Color.contrastText(.textSecondary))
                     #endif
@@ -8420,7 +8420,7 @@ struct EPGGuideView: View {
         }
         return GuideCellPinReader(scroll: hScroll, cellX: x, cellWidth: width, isLive: isLive,
                                   previousLive: previousLive,
-                                  minVisible: Self.liveMinVisibleWidth) { leadingClip, extra in
+                                  minVisible: Self.liveMinVisibleWidth) { leadingClip, extra, raise in
         GuideProgramButton(
             prog: prog, channelItem: channelItem, width: width + extra, rowHeight: rowHeight,
             leadingClip: leadingClip,
@@ -8430,7 +8430,8 @@ struct EPGGuideView: View {
             onWatchCatchup: { ch, gp in handleWatchCatchup(channel: ch, prog: gp) },
             focusedProgramID: $focusedProgramID,
             sidebarOpen: sidebarOpen,
-            compact: previewMode
+            compact: previewMode,
+            onSliverFocus: raise
         )
         .equatable()
         }
@@ -9392,6 +9393,9 @@ private struct GuideProgramButton: View {
     var sidebarOpen: Bool = false
     /// Channel Preview layout: title + tags only (the banner carries the rest).
     var compact: Bool = false
+    /// A cell too narrow for text took or lost focus: the host raises it
+    /// over its neighbors while its label tile is up (`FocusedSliver`).
+    var onSliverFocus: ((Bool) -> Void)? = nil
     /// Fires the moment this cell takes focus (Channel Preview banner).
     #endif
     // Access ReminderManager directly, @ObservedObject on a singleton
@@ -9556,7 +9560,14 @@ private struct GuideProgramButton: View {
             // Deliberately empty: the cell's background still draws, so the
             // programme remains visible as a block on the timeline and stays
             // focusable/selectable. Details are available on selection.
+            #if os(tvOS)
+            // Drawn as an overlay so this view's own frame, which is what
+            // the focus engine sees, is exactly what it was.
             Color.clear
+                .overlay(alignment: .leading) { narrowCellFace }
+            #else
+            Color.clear
+            #endif
         } else {
         VStack(alignment: .leading, spacing: 2) {
             #if os(tvOS)
@@ -9631,7 +9642,7 @@ private struct GuideProgramButton: View {
             // description left this row a partial sliver that .clipped()
             // cut through the badges (Logan 2026-08-07 screenshot).
             HStack(spacing: 4) {
-                Text("\(shortTimeFormatter.string(from: prog.start)) - \(shortTimeFormatter.string(from: prog.end))")
+                Text(ClockFormat.range(prog.start, prog.end))
                     .scaledFont(.system(size: 17))
                     .foregroundColor(isFocused ? .white.opacity(0.6) : Color.contrastText(.textTertiary))
                 if showEpgBadges && width >= minWidthForBadges {
@@ -9705,7 +9716,7 @@ private struct GuideProgramButton: View {
                     .foregroundColor(Color.contrastText(.textSecondary))
                     .lineLimit(nil)
             }
-            Text("\(shortTimeFormatter.string(from: prog.start)) - \(shortTimeFormatter.string(from: prog.end))")
+            Text(ClockFormat.range(prog.start, prog.end))
                 .scaledFont(.system(size: 9 * guideScale).subtext())
                 .foregroundColor(Color.contrastText(.textTertiary))
                 .layoutPriority(1)
@@ -9751,6 +9762,47 @@ private struct GuideProgramButton: View {
         .clipShape(cellShape)
         }
     }
+
+    #if os(tvOS)
+    /// A cell below the text floor: its fill as a block on the timeline, and
+    /// while it has focus a ringed label tile wide enough for its title, over
+    /// its neighbors (`FocusedSliver`). Drawing only.
+    @ViewBuilder
+    private var narrowCellFace: some View {
+        if FocusedSliver.needsLabel(focused: isFocused, cellWidth: width, textFloor: minWidthForText) {
+            let tileMin = FocusedSliver.minWidth(cellWidth: width, textFloor: minWidthForText)
+            let radius: CGFloat = roundedGuideCorners ? LogoCorners.guideRadius : 0
+            let tileShape = RoundedRectangle(
+                cornerRadius: max(0, min(radius, min(tileMin, rowHeight) * LogoCorners.maxRadiusFraction)),
+                style: .continuous)
+            Text(prog.title)
+                .scaledFont(.system(size: 26, weight: .semibold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .padding(.horizontal, FocusedSliver.padding)
+                .padding(.vertical, 6)
+                .frame(minWidth: tileMin, maxWidth: FocusedSliver.maxWidth, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(height: rowHeight, alignment: .top)
+                // Opaque first: the focus fill is translucent, and the
+                // neighbors' titles would read through the tile.
+                .background(cellBackground, in: tileShape)
+                .background(Color.appBackground, in: tileShape)
+                // The same wash and ring as a focused cell wide enough for text.
+                .overlay {
+                    ZStack {
+                        Color.white.opacity(0.20)
+                        tileShape.strokeBorder(Color.white, lineWidth: 4)
+                    }
+                }
+                .clipShape(tileShape)
+        } else {
+            cellShape
+                .fill(cellBackground)
+                .frame(width: width, height: rowHeight)
+        }
+    }
+    #endif
 
     private var reminderKey: String {
         ReminderManager.programKey(channelName: channelItem.name, title: prog.title, start: prog.start)
@@ -9943,6 +9995,10 @@ private struct GuideProgramButton: View {
             .focusable(!sidebarOpen)
             .focused($isFocused)
             .focused(focusedProgramID, equals: prog.id)
+            // A narrow cell's label tile must draw over the next cell.
+            .onChange(of: isFocused) { _, focused in
+                if width < minWidthForText { onSliverFocus?(focused) }
+            }
             .onTapGesture {
                 // Multiview staging owns Select regardless of the map: the
                 // staging flow has no other way to pile channels.
@@ -11283,11 +11339,17 @@ struct GuideCellPinReader<Content: View>: View {
     /// Grid x and width of the previous cell in the row when it is airing.
     let previousLive: (x: CGFloat, width: CGFloat)?
     let minVisible: CGFloat
-    @ViewBuilder let content: (_ clip: CGFloat, _ extra: CGFloat) -> Content
+    @ViewBuilder let content: (_ clip: CGFloat, _ extra: CGFloat, _ raise: @escaping (Bool) -> Void) -> Content
+    /// The cell is narrow and focused: its label tile draws over every
+    /// neighbor, the extended airing cell included (`FocusedSliver`).
+    @State private var raised = false
     var body: some View {
         let (clip, extra) = pins(viewLeft: -scroll.offset)
-        content(clip, extra)
-            .zIndex(extra > 0 ? 1 : 0)
+        let raise: (Bool) -> Void = { up in
+            if raised != up { raised = up }
+        }
+        content(clip, extra, raise)
+            .zIndex(raised ? 2 : (extra > 0 ? 1 : 0))
     }
 
     private func pins(viewLeft: CGFloat) -> (CGFloat, CGFloat) {
@@ -11394,7 +11456,7 @@ struct GuideCanvasRow: View {
     @State private var showNewCollectionAlert = false
     @State private var newCollectionName = ""
 
-    /// "h:mm - h:mm" strings, shared by every row. Keyed by the two
+    /// "h:mm - h:mm a" strings (`ClockFormat.range`), shared by every row. Keyed by the two
     /// instants; dropped when the clock format changes.
     private static var timeCache: [String: String] = [:]
     private static var timeCacheFormat = ""
@@ -11407,7 +11469,7 @@ struct GuideCanvasRow: View {
         }
         let key = "\(p.start.timeIntervalSinceReferenceDate)|\(p.end.timeIntervalSinceReferenceDate)"
         if let s = Self.timeCache[key] { return s }
-        let s = "\(shortTimeFormatter.string(from: p.start)) - \(shortTimeFormatter.string(from: p.end))"
+        let s = ClockFormat.range(p.start, p.end)
         Self.timeCache[key] = s
         return s
     }
@@ -12419,13 +12481,14 @@ enum GuideCanvasRenderer {
     private nonisolated static func drawBadges(_ s: GuideCanvasRenderSpec, top: CGFloat, height: CGFloat, in c: CGContext) {
         var x: CGFloat = 0
         let limit = avail(s, top: top, h: height)
+        let padH = EpgBadgeStyle.padH(compact: true, tv: false)
         func pill(_ text: String, font: UIFont, textColor: CGColor, fill: CGColor?, stroke: CGColor?) -> Bool {
             let line = CTLineCreateWithAttributedString(attr(text, font, textColor))
             let tw = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-            let w = tw + 6
+            let w = EpgBadgeStyle.chipWidth(textWidth: tw, padH: padH)
             guard x + w <= limit else { return false }
             let rect = CGRect(x: x, y: top, width: w, height: height)
-            let path = UIBezierPath(roundedRect: rect, cornerRadius: 3).cgPath
+            let path = UIBezierPath(roundedRect: rect, cornerRadius: EpgBadgeStyle.corner).cgPath
             if let fill {
                 c.setFillColor(fill)
                 c.addPath(path)
@@ -12434,12 +12497,12 @@ enum GuideCanvasRenderer {
             if let stroke {
                 c.setStrokeColor(stroke)
                 c.setLineWidth(1)
-                c.addPath(UIBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerRadius: 3).cgPath)
+                c.addPath(UIBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), cornerRadius: EpgBadgeStyle.corner).cgPath)
                 c.strokePath()
             }
             c.saveGState()
             c.textMatrix = .identity
-            c.translateBy(x: x + 3, y: top + (height - font.lineHeight) / 2 + font.ascender)
+            c.translateBy(x: x + padH, y: top + (height - font.lineHeight) / 2 + font.ascender)
             c.scaleBy(x: 1, y: -1)
             c.textPosition = .zero
             CTLineDraw(line, c)
